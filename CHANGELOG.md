@@ -1,3 +1,20 @@
+## **v2.2.0** (2026-11-28)
+
+- **Breaking:** Require Node.js `>=22.13.0` for the updated runtime dependencies and toolchain.
+- Update dependencies, including Commander 15, Glob 14, Changesets 3, Vitest 5, and patched tar releases. Retain TypeScript 6.0.3 until typescript-eslint supports version 7.
+- Remove unused direct dependencies on esbuild and the legacy ESLint config adapter.
+- Reject source path traversal, absolute paths, symlinks, special files, unsafe output metadata, and destinations that overlap inputs, including through symlinked parents.
+- Write archives atomically and track generated files so failed builds preserve existing outputs and restore rebuilt style archives.
+- Preserve existing archive permissions, handle cleanup failures after committed writes, and omit unpacked payload directories from rebuilt styles.
+- Detect circular included packages and unmatched required globs; enforce exact filename casing across platforms.
+- Bound concurrent file lookups, reuse source-directory metadata, and avoid scanning unrelated top-level entries when creating the final archive.
+- Load the packaging stack only when building, keeping help, version, and CLI argument error handling lightweight.
+- Fix plain required-package declarations without file attributes and distinguish XML read errors from malformed XML. Limit manifest size to 16 MB.
+- Return structured JSON for CLI argument errors, protect custom PIP and tree keys, and correct tree indentation between sibling directories.
+- Expand regression coverage for packaging security, failure recovery, JSON output, and tree rendering. Run CI on supported Node versions and Windows, with dependency auditing and pinned GitHub Actions.
+- Enforce LF text checkouts on every platform so Windows formatting checks use the same files as Linux.
+- Correct the documented GitHub Release/OIDC publishing flow and destination filenames, and migrate the Changesets Action v2 input names.
+
 ## **v2.1.0** (2026-04-23)
 
 - **Breaking:** Require Node.js `>=20`

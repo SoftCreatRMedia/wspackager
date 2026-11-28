@@ -1,13 +1,16 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { glob, hasMagic } from 'glob'
+import { Glob, glob, hasMagic } from 'glob'
 import * as tar from 'tar'
 import { buildTree, outputTree } from './TreeBuilder.js'
 import PackageXmlParser from './PackageXmlParser.js'
 import TaskRunner from './TaskRunner.js'
 import Util from './Util.js'
 import ConsoleStyle from './ConsoleStyle.js'
+import SourceFiles, { normalizeSourcePath, hasControlCharacters } from './SourceFiles.js'
+import { mapConcurrent } from './concurrency.js'
 import { FileAccessError, PackageLookupError } from './errors.js'
 import type { FileInstruction, PackageInfo, RunResult } from './types.js'
 
@@ -45,33 +48,44 @@ export default class Packager {
   private readonly packageInfo: PackageInfo
   private readonly sourceRoot: string
   private readonly filesToPackage: FileInstruction[]
+  private readonly sourceFiles: SourceFiles
+  private readonly createdArchives = new Set<string>()
+  private readonly archiveBackups = new Map<string, string>()
+  private backupDirectory: string | undefined
   private readonly intermediateFiles = new Set<string>()
   private readonly intermediateFolders = new Set<string>()
   private destination = ''
   private packagingPlan: PackagingPlan | null = null
   private readonly pathStateCache = new Map<string, Promise<CachedPathState>>()
-  private readonly directoryEntriesCache = new Map<string, Promise<string[]>>()
 
-  constructor(files: FileInstruction[], packageInfo: PackageInfo, sourceRoot: string) {
+  constructor(
+    files: FileInstruction[],
+    packageInfo: PackageInfo,
+    sourceRoot: string,
+    private readonly ancestors: readonly string[] = [],
+    sourceFiles = new SourceFiles(sourceRoot),
+    private readonly onCommit?: (archive: string) => void
+  ) {
     this.packageInfo = packageInfo
     this.sourceRoot = sourceRoot
-
-    // Order by intermediate files
-    files.sort((a, b) => {
-      if (a.intermediate > b.intermediate) return -1
-      return 1
-    })
+    this.sourceFiles = sourceFiles
 
     // Remove duplicates from array by path
     const unique = new Map<string, FileInstruction>()
     files.forEach((item) => {
-      unique.set(item.path, item)
+      const normalized = normalizeSourcePath(item.path)
+      const previous = unique.get(normalized)
+      unique.set(normalized, {
+        ...item,
+        path: normalized,
+        intermediate: item.intermediate && (previous?.intermediate ?? true),
+        forcePrepack: item.forcePrepack || previous?.forcePrepack,
+      })
     })
 
-    this.filesToPackage = [...unique.values()].map((item) => ({
-      ...item,
-      path: normalizePath(item.path),
-    }))
+    this.filesToPackage = [...unique.values()].toSorted(
+      (a, b) => Number(b.intermediate) - Number(a.intermediate)
+    )
 
     for (const file of this.filesToPackage) {
       if (!file.intermediate) {
@@ -80,21 +94,19 @@ export default class Packager {
 
       const normalized = normalizePath(file.path)
       this.intermediateFiles.add(normalized)
-      this.intermediateFolders.add(normalized.replace(/\.tar$/, ''))
+      this.intermediateFolders.add(Util.stripTarballExtension(normalized))
     }
   }
 
   private resolveInputPath(filePath: string): string {
-    if (path.isAbsolute(filePath)) {
-      return filePath
-    }
-
-    return path.join(this.sourceRoot, filePath)
+    return this.sourceFiles.resolve(filePath)
   }
 
   private async loadPathState(resolved: string): Promise<CachedPathState> {
     try {
-      const stats = await fs.promises.stat(resolved)
+      const stats = await this.sourceFiles.stat(path.relative(this.sourceRoot, resolved))
+      if (!stats) return { exists: false, isDirectory: false, isReadable: false }
+      await fs.promises.access(resolved, fs.constants.R_OK)
       return {
         exists: true,
         isDirectory: stats.isDirectory(),
@@ -127,19 +139,6 @@ export default class Packager {
     return pending
   }
 
-  private getDirectoryEntries(directory: string): Promise<string[]> {
-    const resolved = this.resolveInputPath(directory)
-    const cached = this.directoryEntriesCache.get(resolved)
-
-    if (cached) {
-      return cached
-    }
-
-    const pending = fs.promises.readdir(resolved)
-    this.directoryEntriesCache.set(resolved, pending)
-    return pending
-  }
-
   async run(destination: string, quiet: boolean): Promise<RunResult> {
     this.destination = destination
 
@@ -148,6 +147,7 @@ export default class Packager {
 
     try {
       await this.findLocalFiles()
+      await this.validateDestination()
       await this.writeTreeStructure(quiet)
       await this.prepackage()
 
@@ -168,7 +168,7 @@ export default class Packager {
     }
 
     try {
-      await this.cleanup()
+      await this.cleanup(error === null)
     } catch (cleanupError) {
       if (!error) {
         error = cleanupError
@@ -186,11 +186,11 @@ export default class Packager {
     const stats = await fs.promises.stat(this.getDestinationPath())
 
     const bytesToSize = (bytes: number): string => {
-      const sizes = ['Bytes', 'KB', 'MB', 'GB']
+      const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB']
 
       if (bytes === 0) return '0 Byte'
 
-      const i = parseInt(String(Math.floor(Math.log(bytes) / Math.log(1024))), 10)
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1000)), sizes.length - 1)
 
       return `${Math.round(bytes / Math.pow(1000, i))} ${sizes[i]}`
     }
@@ -210,8 +210,15 @@ export default class Packager {
       paths: [],
     }
 
-    if (hasMagic(adjustedPath)) {
-      newItem.paths = (await glob(adjustedPath, { cwd: this.sourceRoot })).map(normalizePath)
+    if (hasMagic(instructionPath, { magicalBraces: true }) || instructionPath.includes('{')) {
+      const query = new Glob(instructionPath, { cwd: this.sourceRoot, nodir: true, nocase: false })
+      // Validate brace expansion before glob performs any filesystem traversal.
+      for (const pattern of query.patterns) normalizeSourcePath(pattern.globString())
+      newItem.paths = (await query.walk()).map(normalizeSourcePath).sort()
+      if (newItem.paths.length === 0) {
+        throw this.createDirectFileValidationError([instructionPath], [])
+      }
+      newItem.originalExists = true
       return newItem
     }
 
@@ -240,34 +247,36 @@ export default class Packager {
     missing: string[]
     ambiguous: Array<{ file: string; roots: string[] }>
   }> {
-    const resolutions = await Promise.all(
-      direct.map(async (file) => {
-        const directState = await this.getPathState(file)
-        if (directState.isReadable) {
-          return { type: 'direct' as const, file }
-        }
-
-        const matches = await Promise.all(
-          prepackRoots.map(async (root) => {
-            const candidate = normalizePath(path.join(root, file))
-            const candidateState = await this.getPathState(candidate)
-            return candidateState.isReadable ? root : null
+    const resolutions = await mapConcurrent(direct, async (file) => {
+      const directState = await this.getPathState(file)
+      if (directState.isReadable) {
+        if (directState.isDirectory) {
+          throw new FileAccessError(`Required file '${file}' is a directory.`, {
+            code: 'REQUIRED_FILE_INVALID',
+            meta: { file },
           })
-        )
-
-        const matchingRoots = matches.filter((root): root is string => root !== null)
-
-        if (matchingRoots.length === 1) {
-          return { type: 'provided' as const }
         }
+        return { type: 'direct' as const, file }
+      }
 
-        if (matchingRoots.length > 1) {
-          return { type: 'ambiguous' as const, file, roots: matchingRoots }
-        }
-
-        return { type: 'missing' as const, file }
+      const matches = await mapConcurrent(prepackRoots, async (root) => {
+        const candidate = normalizePath(path.join(root, file))
+        const candidateState = await this.getPathState(candidate)
+        return candidateState.isReadable && !candidateState.isDirectory ? root : null
       })
-    )
+
+      const matchingRoots = matches.filter((root): root is string => root !== null)
+
+      if (matchingRoots.length === 1) {
+        return { type: 'provided' as const }
+      }
+
+      if (matchingRoots.length > 1) {
+        return { type: 'ambiguous' as const, file, roots: matchingRoots }
+      }
+
+      return { type: 'missing' as const, file }
+    })
 
     const existingDirect = resolutions
       .filter((entry): entry is { type: 'direct'; file: string } => entry.type === 'direct')
@@ -335,11 +344,9 @@ export default class Packager {
   }
 
   private async findLocalFiles(): Promise<void> {
-    const results = await Promise.all(this.filesToPackage.map((item) => this.processInstruction(item)))
+    const results = await mapConcurrent(this.filesToPackage, (item) => this.processInstruction(item))
     const preliminaryPlan = this.buildPackagingPlan(results)
-    const uniqueDirect = [
-      ...new Set(preliminaryPlan.direct.map((item) => normalizePath(item).replace(/^\/+/, ''))),
-    ]
+    const uniqueDirect = [...new Set(preliminaryPlan.direct.map(normalizeSourcePath))]
     const prepackRoots = [
       ...new Set(preliminaryPlan.prepack.filter((item) => !item.isPackage).map((item) => item.paths[0])),
     ]
@@ -361,28 +368,100 @@ export default class Packager {
     outputPath,
     gzip = false,
     filter,
+    onCommit,
   }: {
     cwd: string
     entries: string[]
     outputPath: string
     gzip?: boolean
     filter: (filePath: string) => boolean
+    onCommit?: () => void
   }): Promise<void> {
     await fs.promises.mkdir(path.dirname(outputPath), { recursive: true })
-
-    const output = fs.createWriteStream(outputPath)
-    const packStream = tar.c(
-      {
+    const temporaryDirectory = await fs.promises.mkdtemp(path.join(path.dirname(outputPath), '.wspackager-'))
+    const temporaryPath = path.join(temporaryDirectory, 'archive')
+    try {
+      const previous = await fs.promises.stat(outputPath).catch((error: unknown) => {
+        if (getErrorCode(error) !== 'ENOENT') throw error
+        return undefined
+      })
+      const output = fs.createWriteStream(temporaryPath, { flags: 'wx' })
+      let invalidEntry: FileAccessError | undefined
+      const packStream = new tar.Pack({
         cwd,
         portable: true,
         preservePaths: false,
+        strict: true,
         gzip,
-        filter,
-      },
-      entries
-    )
+        filter: (filePath, stats) => {
+          if (invalidEntry || !filter(filePath)) return false
+          if (filePath.includes('\\') || filePath.includes(':') || hasControlCharacters(filePath)) {
+            invalidEntry = new FileAccessError(`Invalid filename in package source: '${filePath}'.`, {
+              code: 'SOURCE_PATH_INVALID',
+              meta: { path: filePath },
+            })
+            return false
+          }
+          if (!('isFile' in stats) || stats.isSymbolicLink() || (!stats.isFile() && !stats.isDirectory())) {
+            invalidEntry = new FileAccessError(`Unsupported file type in package source: '${filePath}'.`, {
+              code: 'SOURCE_FILE_TYPE_INVALID',
+              meta: { path: filePath },
+            })
+            return false
+          }
+          return true
+        },
+      })
+      const complete = pipeline(packStream, output)
+      for (const entry of entries) packStream.add(entry)
+      packStream.end()
+      await complete
+      if (invalidEntry) throw invalidEntry
+      if (previous?.isFile()) await fs.promises.chmod(temporaryPath, previous.mode & 0o777)
+      await fs.promises.rename(temporaryPath, outputPath)
+      onCommit?.()
+    } finally {
+      await fs.promises.rm(temporaryDirectory, { recursive: true, force: true })
+    }
+  }
 
-    await pipeline(packStream, output)
+  private async canonicalPath(file: string): Promise<string> {
+    try {
+      return await fs.promises.realpath(file)
+    } catch (error) {
+      if (getErrorCode(error) !== 'ENOENT') throw error
+      return path.join(await this.canonicalPath(path.dirname(file)), path.basename(file))
+    }
+  }
+
+  private async validateDestination(): Promise<void> {
+    if (!this.packagingPlan) return
+    const destination = await this.canonicalPath(this.getDestinationPath())
+    const source = await fs.promises.realpath(this.sourceRoot)
+    const inputs = this.packagingPlan.direct.concat(
+      this.packagingPlan.prepack.flatMap((item) => [item.original, ...item.paths])
+    )
+    for (const input of inputs) {
+      const relative = path.relative(path.join(source, input), destination)
+      if (
+        relative === '' ||
+        (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
+      ) {
+        throw new FileAccessError(`Destination conflicts with package source '${input}'.`, {
+          code: 'DESTINATION_CONFLICT',
+          meta: { destination, source: input },
+        })
+      }
+    }
+  }
+
+  private async backupArchive(instruction: ProcessingInstruction): Promise<void> {
+    if (!instruction.originalExists || !instruction.forcePrepack) return
+    this.backupDirectory ??= await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wspackager-backup-'))
+    const backup = path.join(this.backupDirectory, String(this.archiveBackups.size))
+    const original = this.resolveInputPath(instruction.original)
+    await fs.promises.copyFile(original, backup)
+    this.archiveBackups.set(original, backup)
   }
 
   private async prepackage(): Promise<void> {
@@ -423,7 +502,7 @@ export default class Packager {
       }
 
       try {
-        entries = await this.getDirectoryEntries(dir)
+        entries = (await fs.promises.readdir(absoluteDir)).sort()
       } catch (err) {
         const code = getErrorCode(err)
 
@@ -441,16 +520,16 @@ export default class Packager {
         throw err
       }
 
+      await this.backupArchive(instruction)
       await this.createTarArchive({
         cwd: absoluteDir,
         entries,
         outputPath: this.resolveInputPath(instruction.original),
         gzip: Util.isGzipTarball(instruction.original),
+        onCommit: () => {
+          this.createdArchives.add(this.resolveInputPath(instruction.original))
+        },
         filter: (filePath) => {
-          if (instruction.forcePrepack) {
-            return true
-          }
-
           const relative = normalizePath(path.join(dir, filePath))
 
           return !this.isIntermediateFile(relative)
@@ -464,10 +543,12 @@ export default class Packager {
     const destination = this.resolveInputPath(instruction.original)
 
     const runPackager = async (source: string) => {
-      await new TaskRunner({ source, destination, quiet: true }).run()
+      await new TaskRunner({ source, destination, quiet: true }, this.ancestors, () => {
+        this.createdArchives.add(destination)
+      }).run()
     }
 
-    const state = await this.getPathState(dir)
+    const state = await this.getPathState(instruction.paths[0])
 
     if (state.exists) {
       await runPackager(dir)
@@ -509,7 +590,8 @@ export default class Packager {
       const parser = new PackageXmlParser(path.dirname(absoluteFile))
 
       try {
-        await parser.readXml(absoluteFile)
+        await this.sourceFiles.stat(path.relative(this.sourceRoot, absoluteFile))
+        await parser.readXml('package.xml')
 
         parser.parseInfo()
 
@@ -570,13 +652,18 @@ export default class Packager {
     })
 
     const destination = this.getDestinationPath()
-    const entries = await fs.promises.readdir(this.sourceRoot)
+    const entries = [
+      ...new Set(
+        files.filter((file) => !this.isIntermediateFile(file, true)).map((file) => file.split('/')[0])
+      ),
+    ].sort()
 
     await this.createTarArchive({
       cwd: this.sourceRoot,
       entries,
       outputPath: destination,
       gzip: Util.isGzipTarball(destination),
+      onCommit: () => this.onCommit?.(destination),
       filter: (filePath) => {
         const file = normalizePath(filePath)
         return !this.isIntermediateFile(file, true) && (folderSet.has(file) || fileSet.has(file))
@@ -602,24 +689,20 @@ export default class Packager {
     return destination
   }
 
-  private async cleanup(): Promise<void> {
-    if (!this.packagingPlan || this.packagingPlan.prepack.length <= 0) {
-      return
-    }
-
-    const deleteTasks = this.packagingPlan.prepack
-      .filter((item) => Util.isTarball(item.original) && (!item.originalExists || item.forcePrepack))
-      .map(async (item) => {
-        try {
-          await fs.promises.unlink(this.resolveInputPath(item.original))
-        } catch (err) {
-          if (getErrorCode(err) !== 'ENOENT') {
-            throw err
-          }
+  private async cleanup(success: boolean): Promise<void> {
+    const results = await Promise.allSettled(
+      [...this.createdArchives].map(async (archive) => {
+        const backup = this.archiveBackups.get(archive)
+        if (!success && backup) {
+          await fs.promises.copyFile(backup, archive)
+        } else {
+          await fs.promises.rm(archive, { force: true })
         }
       })
-
-    await Promise.all(deleteTasks)
+    )
+    const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason)
+    if (errors.length > 0) throw new AggregateError(errors, 'Unable to clean up generated archives.')
+    if (this.backupDirectory) await fs.promises.rm(this.backupDirectory, { recursive: true, force: true })
   }
 
   private async writeTreeStructure(quiet: boolean): Promise<void> {

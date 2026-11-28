@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ParseResult, ParsedInstruction } from './types.js'
+import SourceFiles, { normalizeSourcePath } from './SourceFiles.js'
+import { mapConcurrent } from './concurrency.js'
 
 /**
  * A list of all PIPs shipped with WSC and their default file names.
@@ -21,17 +23,23 @@ export default class PipParser {
   private readonly additionalPips: Record<string, string>
   private readonly rootDir: string
   private readonly fileExistsCache = new Map<string, Promise<boolean>>()
+  private readonly sourceFiles: SourceFiles
 
-  constructor(additionalPips: Record<string, string>, rootDir = process.cwd()) {
+  constructor(
+    additionalPips: Record<string, string>,
+    rootDir = process.cwd(),
+    sourceFiles = new SourceFiles(rootDir)
+  ) {
     this.additionalPips = additionalPips
     this.rootDir = rootDir
+    this.sourceFiles = sourceFiles
   }
 
   async run(instructions: ParsedInstruction[]): Promise<ParseResult> {
     const pips = this.getPipList()
 
     return {
-      files: await Promise.all(instructions.map((instruction) => this.getFileName(instruction, pips))),
+      files: await mapConcurrent(instructions, (instruction) => this.getFileName(instruction, pips)),
       styles: this.getStylePaths(instructions),
     }
   }
@@ -63,10 +71,11 @@ export default class PipParser {
       return cached
     }
 
-    const pending = fs.promises
-      .access(resolved, fs.constants.R_OK)
-      .then(() => true)
-      .catch(() => false)
+    const pending = this.sourceFiles.stat(filePath).then(async (stats) => {
+      if (!stats?.isFile()) return false
+      await fs.promises.access(resolved, fs.constants.R_OK)
+      return true
+    })
 
     this.fileExistsCache.set(resolved, pending)
     return pending
@@ -77,12 +86,12 @@ export default class PipParser {
     pips: Record<string, string | null>
   ): Promise<string> {
     if (instruction.path) {
-      return instruction.path
+      return normalizeSourcePath(instruction.path)
     }
 
-    const pipFileName = pips[instruction.type]
+    const pipFileName = Object.hasOwn(pips, instruction.type) ? pips[instruction.type] : undefined
     if (typeof pipFileName === 'string' && pipFileName.length > 0) {
-      return pipFileName
+      return normalizeSourcePath(pipFileName)
     }
 
     // default value for all xml based pips

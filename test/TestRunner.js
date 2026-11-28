@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { exec as execCb } from 'node:child_process'
+import { execFile as execFileCallback } from 'node:child_process'
+import process from 'node:process'
 import { promisify } from 'node:util'
 import * as tar from 'tar'
 import { expect } from 'vitest'
@@ -10,7 +11,8 @@ import * as wspackager from '../lib/index.js'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const exec = promisify(execCb)
+const execFile = promisify(execFileCallback)
+const bin = fileURLToPath(new URL('../lib/bin.js', import.meta.url))
 const EXPECTED_FILE = 'com.example.test_v1.0.0-{test_name}.tar'
 
 export default class TestRunner {
@@ -40,22 +42,20 @@ export default class TestRunner {
     return wspackager.run(options)
   }
 
-  async runCli(useDestination = true, outputFilename = false, extraArgs = '') {
+  async runCli(useDestination = true, outputFilename = false, extraArgs = []) {
     if (!outputFilename) {
       outputFilename = EXPECTED_FILE.replace('{test_name}', 'cli')
     }
 
     await this.deletePreviousTestBuild(outputFilename)
 
-    let command = `cd "${this.getTestPackagePath()}" && node ../../lib/bin.js`
+    const args = [bin]
     if (useDestination) {
-      command += ` -d "${outputFilename}"`
+      args.push('-d', outputFilename)
     }
-    if (extraArgs) {
-      command += ` ${extraArgs}`
-    }
-
-    const result = await exec(command)
+    const result = await execFile(process.execPath, [...args, ...extraArgs], {
+      cwd: this.getTestPackagePath(),
+    })
     if (result.stderr) {
       throw new Error(result.stderr)
     }
@@ -64,22 +64,20 @@ export default class TestRunner {
     return outputFilename
   }
 
-  async runCliJson(useDestination = true, outputFilename = false, extraArgs = '') {
+  async runCliJson(useDestination = true, outputFilename = false, extraArgs = []) {
     if (!outputFilename) {
       outputFilename = EXPECTED_FILE.replace('{test_name}', 'cli-json')
     }
 
     await this.deletePreviousTestBuild(outputFilename)
 
-    let command = `cd "${this.getTestPackagePath()}" && node ../../lib/bin.js --json`
+    const args = [bin, '--json']
     if (useDestination) {
-      command += ` -d "${outputFilename}"`
+      args.push('-d', outputFilename)
     }
-    if (extraArgs) {
-      command += ` ${extraArgs}`
-    }
-
-    const result = await exec(command)
+    const result = await execFile(process.execPath, [...args, ...extraArgs], {
+      cwd: this.getTestPackagePath(),
+    })
     if (result.stderr) {
       throw new Error(result.stderr)
     }
@@ -89,20 +87,16 @@ export default class TestRunner {
     return payload
   }
 
-  async runCliJsonError(extraArgs = '') {
-    let command = `cd "${this.getTestPackagePath()}" && node ../../lib/bin.js --json`
-    if (extraArgs) {
-      command += ` ${extraArgs}`
-    }
-
+  async runCliJsonError(extraArgs = []) {
     try {
-      await exec(command)
+      await execFile(process.execPath, [bin, '--json', ...extraArgs], { cwd: this.getTestPackagePath() })
       throw new Error('Expected CLI command to fail')
     } catch (error) {
       if (!error.stderr) {
         throw error
       }
-
+      expect(error.code).toBe(1)
+      expect(error.stdout).toBe('')
       return JSON.parse(error.stderr)
     }
   }
@@ -139,6 +133,6 @@ export default class TestRunner {
       },
     })
 
-    expect(this.expectedContent.sort()).toEqual(content.sort())
+    expect(this.expectedContent.toSorted()).toEqual(content.sort())
   }
 }

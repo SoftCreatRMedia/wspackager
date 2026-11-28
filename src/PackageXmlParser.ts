@@ -4,6 +4,7 @@ import process from 'node:process'
 import xml2js from 'xml2js'
 import PipParser from './PipParser.js'
 import Util from './Util.js'
+import SourceFiles, { normalizeSourcePath, hasControlCharacters } from './SourceFiles.js'
 import { FileAccessError, InvalidXmlError } from './errors.js'
 import type { FileInstruction, PackageInfo, ParsedInstruction } from './types.js'
 
@@ -49,13 +50,19 @@ const isRecord = (value: unknown): value is XmlNode =>
 
 export default class PackageXmlParser {
   private readonly sourceRoot: string
+  private readonly sourceFiles: SourceFiles
   private pips: Record<string, string>
   private xml!: NormalizedPackageXml
   private filesToPackage: FileInstruction[] = []
   public info!: PackageInfo
 
-  constructor(sourceRoot = process.cwd(), pips: Record<string, string> = {}) {
+  constructor(
+    sourceRoot = process.cwd(),
+    pips: Record<string, string> = {},
+    sourceFiles = new SourceFiles(sourceRoot)
+  ) {
     this.sourceRoot = sourceRoot
+    this.sourceFiles = sourceFiles
     this.pips = pips
   }
 
@@ -72,11 +79,7 @@ export default class PackageXmlParser {
   }
 
   private resolvePath(file: string): string {
-    if (path.isAbsolute(file)) {
-      return file
-    }
-
-    return path.join(this.sourceRoot, file)
+    return this.sourceFiles.resolve(file)
   }
 
   private invalidPackageStructure(detail: string, file: string, cause?: unknown): never {
@@ -181,6 +184,7 @@ export default class PackageXmlParser {
     const instructions: ParsedInstruction[] = []
 
     for (const [groupIndex, groupValue] of instructionGroups.entries()) {
+      if (groupValue === '') continue
       const group = this.expectObject(
         groupValue,
         `package/instructions[${groupIndex}]`,
@@ -224,9 +228,10 @@ export default class PackageXmlParser {
           this.invalidPackageStructure.bind(this)
         )
 
+        const instructionPath = this.extractText(instruction._)
         instructions.push({
           type,
-          path: this.extractText(instruction._),
+          path: instructionPath === undefined ? undefined : normalizeSourcePath(instructionPath),
         })
       }
     }
@@ -253,6 +258,7 @@ export default class PackageXmlParser {
     const packages: AdditionalPackage[] = []
 
     for (const [groupIndex, groupValue] of groups.entries()) {
+      if (groupValue === '') continue
       const group = this.expectObject(
         groupValue,
         `package/${sectionName}[${groupIndex}]`,
@@ -273,6 +279,8 @@ export default class PackageXmlParser {
       )
 
       for (const [entryIndex, entryValue] of entryList.entries()) {
+        // Dependencies without a file attribute are resolved by WSC, not bundled.
+        if (typeof entryValue === 'string') continue
         const entry = this.expectObject(
           entryValue,
           `package/${sectionName}[${groupIndex}]/${attributeKey}[${entryIndex}]`,
@@ -280,7 +288,7 @@ export default class PackageXmlParser {
           this.invalidPackageStructure.bind(this)
         )
         const attributes = this.expectObject(
-          entry.$,
+          entry.$ ?? {},
           `package/${sectionName}[${groupIndex}]/${attributeKey}[${entryIndex}]/@file`,
           file,
           this.invalidPackageStructure.bind(this)
@@ -292,7 +300,7 @@ export default class PackageXmlParser {
         }
 
         packages.push({
-          file: packageFile,
+          file: normalizeSourcePath(packageFile),
           identifier: this.expectText(
             entry._,
             `package/${sectionName}[${groupIndex}]/${attributeKey}[${entryIndex}]`,
@@ -363,6 +371,15 @@ export default class PackageXmlParser {
       this.invalidPackageStructure.bind(this)
     )
 
+    for (const [field, value] of [
+      ['package/@name', name],
+      ['package/packageinformation[0]/version', version],
+    ]) {
+      if (/[\\/:]/.test(value) || hasControlCharacters(value) || value === '.' || value === '..') {
+        this.invalidPackageStructure(field, file)
+      }
+    }
+
     return {
       package: {
         name,
@@ -381,13 +398,13 @@ export default class PackageXmlParser {
     const resolved = this.resolvePath(file)
 
     try {
-      const data = await fs.promises.readFile(resolved)
+      const data = await this.readDocument(file, 'package')
       const parser = new xml2js.Parser()
       const rawDocument = await parser.parseStringPromise(data)
 
       this.xml = this.normalizePackageXml(rawDocument, resolved)
     } catch (err) {
-      if (err instanceof InvalidXmlError) {
+      if (err instanceof InvalidXmlError || err instanceof FileAccessError) {
         throw err
       }
 
@@ -407,6 +424,33 @@ export default class PackageXmlParser {
     }
   }
 
+  private async readDocument(file: string, kind: 'package' | 'style'): Promise<Buffer> {
+    const resolved = this.resolvePath(file)
+    try {
+      const stats = await this.sourceFiles.stat(file)
+      if (!stats?.isFile()) {
+        throw new FileAccessError(`The ${kind}.xml could not be read.`, {
+          code: `${kind.toUpperCase()}_XML_READ_ERROR`,
+          meta: { file: resolved },
+        })
+      }
+      if (stats.size > 16 * 1024 * 1024) {
+        throw new InvalidXmlError(`The ${kind}.xml exceeds the 16 MB size limit.`, {
+          code: `${kind.toUpperCase()}_XML_TOO_LARGE`,
+          meta: { file: resolved },
+        })
+      }
+      return await fs.promises.readFile(resolved)
+    } catch (error) {
+      if (error instanceof FileAccessError || error instanceof InvalidXmlError) throw error
+      throw new FileAccessError(`The ${kind}.xml could not be read.`, {
+        code: `${kind.toUpperCase()}_XML_READ_ERROR`,
+        cause: error,
+        meta: { file: resolved },
+      })
+    }
+  }
+
   parseInfo(): void {
     const pack = this.xml.package
 
@@ -418,7 +462,7 @@ export default class PackageXmlParser {
   }
 
   private async parsePips(): Promise<void> {
-    const parser = new PipParser(this.pips, this.sourceRoot)
+    const parser = new PipParser(this.pips, this.sourceRoot, this.sourceFiles)
     const list = await parser.run(this.xml.package.instructions)
 
     this.filesToPackage = list.files.map((item) => ({ path: item, intermediate: false }))
@@ -435,12 +479,11 @@ export default class PackageXmlParser {
 
     if (Util.isTarball(stylePath)) {
       const styleDir = Util.stripTarballExtension(stylePath)
-      const resolvedStyleDir = this.resolvePath(styleDir)
 
       try {
-        const dirStats = await fs.promises.stat(resolvedStyleDir)
+        const dirStats = await this.sourceFiles.stat(styleDir)
 
-        if (dirStats.isDirectory()) {
+        if (dirStats?.isDirectory()) {
           // Prefer rebuilding from unpacked style directory when available.
           await this.parseStyleXML(styleDir)
           this.markInstructionForPrepack(stylePath)
@@ -456,11 +499,13 @@ export default class PackageXmlParser {
       const archivePath = this.resolvePath(stylePath)
 
       try {
+        await this.sourceFiles.stat(stylePath)
         await fs.promises.access(archivePath, fs.constants.R_OK)
 
         // If the archive already exists, include it as-is and do not parse style.xml.
         return
       } catch (err) {
+        if (err instanceof FileAccessError) throw err
         if (getErrorCode(err) !== 'ENOENT') {
           throw new FileAccessError('The style archive could not be read.', {
             code: 'STYLE_ARCHIVE_READ_ERROR',
@@ -528,7 +573,7 @@ export default class PackageXmlParser {
         this.invalidStyleStructure.bind(this)
       )
 
-      additionalPackages.push({ path: filename, intermediate: true })
+      additionalPackages.push({ path: normalizeSourcePath(filename), intermediate: true })
     }
 
     return { files: additionalPackages }
@@ -538,7 +583,7 @@ export default class PackageXmlParser {
     const resolved = this.resolvePath(path.join(stylePath, 'style.xml'))
 
     try {
-      const data = await fs.promises.readFile(resolved)
+      const data = await this.readDocument(path.join(stylePath, 'style.xml'), 'style')
       const parser = new xml2js.Parser()
       const rawDocument = await parser.parseStringPromise(data)
       const result = this.normalizeStyleXml(rawDocument, resolved)
@@ -550,7 +595,7 @@ export default class PackageXmlParser {
         }))
       )
     } catch (err) {
-      if (err instanceof InvalidXmlError) {
+      if (err instanceof InvalidXmlError || err instanceof FileAccessError) {
         throw err
       }
 

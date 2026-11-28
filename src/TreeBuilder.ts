@@ -14,7 +14,7 @@ interface Formatter {
 const log = console.log
 
 export function buildTree(tree: Partial<TreeNode>, item: string): TreeNode {
-  if (!tree._) tree._ = []
+  if (!Object.hasOwn(tree, '_') || !tree._) tree._ = []
 
   if (!item.includes('/')) {
     tree._.push(item)
@@ -23,8 +23,13 @@ export function buildTree(tree: Partial<TreeNode>, item: string): TreeNode {
     const end = item.slice(i + 1)
     const folder = item.slice(0, i)
 
-    if (!tree[folder] || Array.isArray(tree[folder])) {
-      tree[folder] = { _: [] }
+    if (!Object.hasOwn(tree, folder) || !tree[folder] || Array.isArray(tree[folder])) {
+      Object.defineProperty(tree, folder, {
+        value: { _: [] },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
     }
 
     const child = tree[folder] as Partial<TreeNode>
@@ -46,7 +51,7 @@ export function outputTree(
   const files = tree._.concat(Object.keys(tree).filter((item) => item !== '_')).sort()
 
   files.forEach((item, key) => {
-    const value = tree[item]
+    const value = Object.hasOwn(tree, item) ? tree[item] : undefined
     const isFolder = Boolean(item !== '_' && value && !Array.isArray(value))
     const isLastEntry = key === files.length - 1
     const symbol = isLastEntry ? '└' : '├'
@@ -61,11 +66,8 @@ export function outputTree(
     log(`${prefix}${symbol}── ${itemText}`)
 
     if (isFolder) {
-      if (isLastEntry) {
-        levelsDone.push(level)
-      }
-
-      outputTree(value as TreeNode, level + 1, levelsDone, formatter)
+      const childLevelsDone = isLastEntry ? [...levelsDone, level] : [...levelsDone]
+      outputTree(value as TreeNode, level + 1, childLevelsDone, formatter)
     }
   })
 }

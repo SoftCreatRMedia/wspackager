@@ -1,5 +1,13 @@
 # Migration Guide: 1.x -> 2.x
 
+## Version 2.2.0
+
+- Version 2.2.0 requires Node.js `>=22.13.0`. Version 2.1.0 requires Node.js `>=20`.
+- Source paths must be relative to the package root. Parent-directory traversal, absolute paths, symlinks, and special files are rejected. Copy linked resources into the source tree before packaging.
+- Required wildcard patterns must match at least one file, and XML manifests must not exceed 16 MB.
+- Destinations must not overlap package inputs. Failed builds preserve the previous output and restore existing style archives that were rebuilt.
+- `--json` also reports invalid command-line arguments as JSON on stderr. Help and version output remain text.
+
 ## Summary
 
 `wspackager` has been modernized and republished under a scoped package name.

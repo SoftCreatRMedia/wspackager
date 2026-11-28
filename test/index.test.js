@@ -38,7 +38,7 @@ describe('usage tests', () => {
     await new TestRunner('simple-package', EXPECTED_CONTENT).runCli(
       true,
       'com.example.test_v1.0.0-cli-source.tar',
-      '-s'
+      ['-s']
     )
   })
 
@@ -59,8 +59,8 @@ describe('usage tests', () => {
         filesize: expect.any(String),
       },
     })
-    expect(payload.result.path.endsWith('/com.example.test_v1.0.0-cli-json.tar')).toBe(true)
-    expect(payload.source.endsWith('/test/simple-package')).toBe(true)
+    expect(path.basename(payload.result.path)).toBe('com.example.test_v1.0.0-cli-json.tar')
+    expect(payload.source).toBe(path.join(__dirname, 'simple-package'))
   })
 })
 
@@ -221,7 +221,7 @@ describe('modernization tests', () => {
         message: "Unable to prepack 'templates.tar': source directory 'templates' could not be found",
       },
     })
-    expect(payload.source.endsWith('/test/missing-prepack-directory-json')).toBe(true)
+    expect(payload.source).toBe(path.join(__dirname, 'missing-prepack-directory-json'))
 
     await fs.promises.rm(fixtureDir, { recursive: true, force: true })
   })

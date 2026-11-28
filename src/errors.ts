@@ -9,15 +9,11 @@ export class WspackagerError extends Error {
   public readonly meta: Record<string, unknown>
 
   constructor(message: string, options: ErrorOptions = {}) {
-    super(message)
+    super(message, { cause: options.cause })
 
     this.name = this.constructor.name
     this.code = options.code || 'WSPACKAGER_ERROR'
     this.meta = options.meta || {}
-
-    if (options.cause !== undefined) {
-      ;(this as Error & { cause?: unknown }).cause = options.cause
-    }
   }
 }
 

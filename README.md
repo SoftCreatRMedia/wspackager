@@ -8,7 +8,7 @@ Run `npm install -g @softcreatr/wspackager` to install the package globally and 
 
 Once installed, simply run `wspackager` in the same folder that your `package.xml` is at.
 
-`wspackager@2.x` requires Node.js `>=20`.
+Version 2.2.0 and newer require Node.js `>=22.13.0`; version 2.1.0 requires Node.js `>=20`.
 `wspackager@2.x` is published as native ESM and includes TypeScript type declarations.
 `wspackager@2.x` validates direct file paths strictly (including exact casing).
 
@@ -30,6 +30,10 @@ await run({
 `wspackager` will analyze your `package.xml` to only package files that are required for your specified instructions. In cases where the instruction asks for a `.tar` archive it is assumed that you have a folder with the same name in your projects root directory (e.g. if you're using the instruction `<instruction type="file">files.tar</instruction>` it will attempt to package the folder `files` to make `files.tar`).
 
 If a file you specified in your instructions does not exist, the program will exit and alert you. Path checks are strict and case-sensitive. For direct script/database references, a file can also be satisfied via exactly one prepack source directory (for example `files/`).
+
+Source paths must stay inside the package directory. Absolute paths, parent-directory traversal, symbolic links, and special files are rejected. Required wildcard patterns must match at least one file. XML manifests are limited to 16 MB.
+
+Archives are written to temporary files before replacing the destination. Generated prepacks are cleaned up after the build; if a failed build replaced an existing style archive, the original is restored. The destination must not overlap an input archive or source directory.
 
 If you specified any optional packages or filenames for required packages, it will attempt to add these to your final package as well.
 
@@ -74,6 +78,9 @@ See [MIGRATION.md](./MIGRATION.md) for breaking changes and upgrade guidance.
 
 ## Development
 
+Use Node.js 22.13.0 or newer. CI checks Node.js 22, 24, and 26 on Linux, plus Node.js 24 on Windows.
+TypeScript remains on 6.0.3 until typescript-eslint supports TypeScript 7. The dependency ranges are kept compatible rather than bypassing peer dependency checks.
+
 ```bash
 # lint + typecheck + tests + format check
 npm run check
@@ -105,27 +112,13 @@ npm run check
 npm publish --dry-run
 ```
 
-4. Authenticate with npm (if needed):
+4. Commit and push the version, lockfile, changelog, and release changes. Wait for CI to pass.
 
-```bash
-npm login
-npm whoami
-```
+5. Create a tag matching `package.json` (`vX.Y.Z`), push it, then publish a GitHub Release for that tag. A tag push alone does not publish to npm.
 
-5. Publish:
+The `release.yml` workflow validates the project and publishes the scoped public package to npm using Trusted Publishing (OIDC), including provenance. It requires no npm access token. The trusted publisher on npm must name `SoftCreatRMedia/wspackager` and the workflow filename `release.yml`.
 
-```bash
-npm publish
-```
-
-Notes:
-
-- This package is scoped and configured for public publish via `publishConfig.access = public`.
-- If you publish through Changesets directly, you can also use:
-
-```bash
-npm run release
-```
+Do not publish the same version manually as well. Package versions cannot be republished. The package version is only changed when preparing a release, not during dependency maintenance.
 
 #### `--pip [name=file]`
 
@@ -167,7 +160,7 @@ wspackager --json
   "ok": true,
   "tool": {
     "name": "@softcreatr/wspackager",
-    "version": "2.0.0"
+    "version": "2.2.0"
   },
   "source": "/path/to/package",
   "destination": "/path/to/package",
@@ -179,10 +172,10 @@ wspackager --json
 }
 ```
 
-On failure, a JSON error object is written to `stderr` and the process exits with code `1`.
+On failure, a JSON error object is written to `stderr` and the process exits with code `1`. This includes invalid CLI arguments. Success JSON goes to `stdout`; `--json` takes precedence over `--quiet`. `--help` and `--version` keep their usual text output.
 
 #### `--destination [path]` (`-d`)
 
-Specifies a destination where the archive should be saved to. The default is the current working directory, which saves the file to `<packageidentifier>.tar`. You can specify an alternative destination using this option. The placeholders `{name}` and `{version}` will be replaced by the package identifier and version respectively. When using this option, you should always include the file extension `.tar`, as it will not automatically be added:
+Specifies a destination where the archive should be saved to. The default is the current working directory, which saves the file to `<packageidentifier>_v<version>.tar.gz`. A directory destination uses the same filename. An explicit filename must end in `.tar`, `.tar.gz`, or `.tgz`. The placeholders `{name}` and `{version}` are replaced by the package identifier and version respectively:
 
 `wspackager --destination '../build/{name}/{version}.tar'`

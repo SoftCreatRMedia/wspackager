@@ -3,8 +3,7 @@
 import path from 'node:path'
 import process from 'node:process'
 import { createRequire } from 'node:module'
-import { Command } from 'commander'
-import TaskRunner from './TaskRunner.js'
+import { Command, CommanderError, InvalidArgumentError } from 'commander'
 import ConsoleStyle from './ConsoleStyle.js'
 
 const require = createRequire(import.meta.url)
@@ -58,7 +57,7 @@ const collectPips = (value: string, list: Record<string, string>): Record<string
   const parts = value.split('=')
 
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
-    throw new Error('Invalid --pip value. Expected format: name=file')
+    throw new InvalidArgumentError('Invalid --pip value. Expected format: name=file')
   }
 
   list[parts[0]] = parts[1]
@@ -177,7 +176,7 @@ program
     '--pip <name=file>',
     'if default files for custom PIPs are used, use this parameter to specify the default',
     collectPips,
-    {}
+    Object.create(null) as Record<string, string>
   )
   .option(
     '-s, --source [value]',
@@ -191,30 +190,40 @@ program
   )
   .option('--json', 'output machine-readable JSON instead of human-readable logs')
   .option('-q, --quiet', 'omit any output')
-  .parse(process.argv)
 
-const options = program.opts<CliOptions>()
-const normalizedOptions = {
-  ...options,
-  pip: options.pip ?? {},
-  source: normalizeCliPath(options.source),
-  destination: normalizeCliPath(options.destination),
-  quiet: Boolean(options.quiet || options.json),
-  json: Boolean(options.json),
+// Parse errors can occur before Commander reaches the --json option.
+const args = process.argv.slice(2)
+const optionEnd = args.indexOf('--')
+const jsonRequested = args.slice(0, optionEnd === -1 ? args.length : optionEnd).includes('--json')
+
+if (jsonRequested) {
+  program.exitOverride().configureOutput({ writeErr: () => {} })
 }
 
-if (!normalizedOptions.quiet) {
-  renderHeader({ source: normalizedOptions.source })
-}
+const run = async (): Promise<void> => {
+  try {
+    program.parse(process.argv)
 
-new TaskRunner({
-  pips: normalizedOptions.pip,
-  source: normalizedOptions.source,
-  destination: normalizedOptions.destination,
-  quiet: normalizedOptions.quiet,
-})
-  .run()
-  .then((result) => {
+    const options = program.opts<CliOptions>()
+    const normalizedOptions = {
+      ...options,
+      source: normalizeCliPath(options.source),
+      destination: normalizeCliPath(options.destination),
+      quiet: Boolean(options.quiet || options.json),
+    }
+
+    if (!normalizedOptions.quiet) {
+      renderHeader({ source: normalizedOptions.source })
+    }
+
+    const { default: TaskRunner } = await import('./TaskRunner.js')
+    const result = await new TaskRunner({
+      pips: normalizedOptions.pip,
+      source: normalizedOptions.source,
+      destination: normalizedOptions.destination,
+      quiet: normalizedOptions.quiet,
+    }).run()
+
     if (!normalizedOptions.json) {
       return
     }
@@ -224,13 +233,20 @@ new TaskRunner({
       ...createJsonContext(normalizedOptions),
       result,
     })
-  })
-  .catch((err: unknown) => {
-    if (normalizedOptions.json) {
+  } catch (err: unknown) {
+    if (err instanceof CommanderError && err.exitCode === 0) {
+      return
+    }
+
+    if (jsonRequested) {
+      const options = program.opts<CliOptions>()
       const error = err instanceof Error ? err : new Error(String(err))
       const jsonError: CliJsonError = {
         ok: false,
-        ...createJsonContext(normalizedOptions),
+        ...createJsonContext({
+          source: normalizeCliPath(options.source),
+          destination: normalizeCliPath(options.destination),
+        }),
         error: {
           name: error.name,
           message: error.message,
@@ -251,4 +267,7 @@ new TaskRunner({
     }
 
     process.exitCode = 1
-  })
+  }
+}
+
+void run()

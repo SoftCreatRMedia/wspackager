@@ -4,14 +4,20 @@ import process from 'node:process'
 import Packager from './Packager.js'
 import PackageXmlParser from './PackageXmlParser.js'
 import { FileAccessError } from './errors.js'
+import SourceFiles from './SourceFiles.js'
 import type { FileInstruction, PackageInfo, RunResult, RunnerOptions } from './types.js'
 
 export default class TaskRunner {
   public readonly options: RunnerOptions
   public filesToPackage: FileInstruction[] = []
   public xmlInfo!: PackageInfo
+  private readonly sourceFiles: SourceFiles
 
-  constructor(options: Partial<RunnerOptions> = {}) {
+  constructor(
+    options: Partial<RunnerOptions> = {},
+    private readonly ancestors: readonly string[] = [],
+    private readonly onCommit?: (archive: string) => void
+  ) {
     const merged = {
       quiet: false,
       source: '.',
@@ -26,13 +32,21 @@ export default class TaskRunner {
     merged.destination = path.resolve(merged.cwd, merged.destination)
 
     this.options = merged as RunnerOptions
+    this.sourceFiles = new SourceFiles(merged.source)
   }
 
   async run(): Promise<RunResult> {
+    const source = await fs.promises.realpath(this.options.source)
+    if (this.ancestors.includes(source)) {
+      throw new FileAccessError('Included packages contain a circular dependency.', {
+        code: 'PACKAGE_CYCLE',
+        meta: { source, ancestors: this.ancestors },
+      })
+    }
     await this.doesPackageXmlExist()
     await this.readAndParseFile()
 
-    return this.runPackager()
+    return this.runPackager([...this.ancestors, source])
   }
 
   private async doesPackageXmlExist(): Promise<void> {
@@ -48,13 +62,20 @@ export default class TaskRunner {
   }
 
   private async readAndParseFile(): Promise<void> {
-    const parser = new PackageXmlParser(this.options.source, this.options.pips)
+    const parser = new PackageXmlParser(this.options.source, this.options.pips, this.sourceFiles)
 
     await parser.parse(this)
   }
 
-  private async runPackager(): Promise<RunResult> {
-    const packager = new Packager(this.filesToPackage, this.xmlInfo, this.options.source)
+  private async runPackager(ancestors: readonly string[]): Promise<RunResult> {
+    const packager = new Packager(
+      this.filesToPackage,
+      this.xmlInfo,
+      this.options.source,
+      ancestors,
+      this.sourceFiles,
+      this.onCommit
+    )
 
     return packager.run(this.options.destination, this.options.quiet)
   }
